@@ -72,7 +72,7 @@ text: |
 
 - Die .md wird **nur** geändert, wenn sich der erkannte Text tatsächlich ändert. Das hält die Zahl der LiveSync-Revisionen klein.
 - **Obsidian:** Die Kernsuche und Omnisearch indizieren den Rohtext der Notiz, also auch den Inhalt des Codeblocks.
-- **Lernplattform** (`~/Projekte/lernplattform`):
+- **Lernplattform** (`~/projects/lernplattform`):
   - Import des Vaults von der Platte (`MARKDOWN_VAULT_ROOT`) oder per LiveSync/CouchDB (`src/lib/markdown-source.ts`).
   - Die FTS5-Suche (`src/lib/fts.ts`, `tokenize='unicode61 remove_diacritics 2'`) indiziert Chunk-Inhalte. `markdownToSearchText` (`src/lib/markdown-normalize.ts`) entfernt bei Codeblöcken nur die Fence-Marker. → **Der erkannte Text ist dort ohne Änderung durchsuchbar.** `remove_diacritics` verzeiht dabei sogar Umlaut-Fehler der OCR.
   - Optionaler Folgeschritt dort: In `src/components/app/common/markdown.tsx` einen Zweig für `language-ink` neben `mermaid`/`dgmo` einbauen, der die SVG-Vorschau und den erkannten Text zeigt, statt den rohen Codeblock.
