@@ -1,37 +1,66 @@
 import type { Stroke } from "../model/ink-format";
 import { strokeBounds, type Bounds } from "../model/ops";
 
-/** Höhe eines Bands (Doc-Einheiten). Etwa eine Schreibzeile – kleine Bereiche treffen 1–2 Bänder. */
-const BAND = 64;
-/** Striche, die mehr Bänder überspannen, landen in einer eigenen Liste (z. B. riesig skalierte Auswahl). */
-const MAX_BANDS = 256;
+/** Höhe/Breite einer Gitterzelle (Doc-Einheiten). Kleine Bereiche treffen 1–2 Zellen statt der ganzen Zeilenbreite. */
+const BAND_Y = 64;
+const BAND_X = 128;
+/** Striche, die mehr Zellen überspannen, landen in einer eigenen Liste (z. B. riesig skalierte Auswahl). */
+const MAX_CELLS = 256;
+/** Negative X-Koordinaten abbilden, ohne mit positiven Zellen zu kollidieren. */
+const X_BIAS = 16;
+const MAX_X_COL = 4096;
 
 /**
- * Räumlicher Index der Striche eines Dokuments: horizontale Bänder in Doc-Einheiten. Neuzeichnen eines
- * Bereichs (Kachel, Strich-Ende, Radierer) fragt nur die Striche der betroffenen Bänder ab, statt alle zu prüfen.
+ * 2D-Raumindex der Striche eines Dokuments (Y-Bänder × X-Spalten) samt flacher Float32-Bounds.
+ * Neuzeichnen, Radierer, Blame-Hover und Vorschlag-Layout fragen nur die Striche im betroffenen Bereich ab.
  *
- * Der Index kennt keine Mutationen: `sync` vergleicht die Strichliste per Objektidentität (billig, O(n)) und
- * baut bei jeder Abweichung neu auf. Striche sind unveränderlich (neue Form = neues Objekt), daher genügt das.
+ * `sync` hängt neu angefügte Striche inkrementell an (O(Δ) statt komplettem Neuaufbau beim Zeichnen) und baut
+ * nur bei Entfernungen oder Änderungen mittendrin neu auf.
  */
 export class StrokeIndex {
 	private strokes: Stroke[] = [];
-	private bands: number[][] = [];
+	/** Y-Band → X-Spalte → Strich-Indizes (aufsteigend, eindeutig je Zelle) */
+	private rows: (number[][] | undefined)[] = [];
 	private wide: number[] = [];
+	private bMinX = new Float32Array(0);
+	private bMaxX = new Float32Array(0);
+	private bMinY = new Float32Array(0);
+	private bMaxY = new Float32Array(0);
 	private stamp = new Uint32Array(0);
 	private gen = 0;
 
-	/** Mit der aktuellen Strichliste abgleichen; `true`, wenn neu aufgebaut wurde. */
+	/** Mit der aktuellen Strichliste abgleichen; `true`, wenn der Index aktualisiert wurde. */
 	sync(list: readonly Stroke[]): boolean {
 		const cur = this.strokes;
-		if (cur.length === list.length) {
+		const prevLen = cur.length;
+		const nextLen = list.length;
+		if (prevLen === nextLen) {
 			let same = true;
-			for (let i = 0; i < list.length; i++) {
+			for (let i = 0; i < nextLen; i++) {
 				if (cur[i] !== list[i]) {
 					same = false;
 					break;
 				}
 			}
 			if (same) return false;
+		} else if (nextLen > prevLen && prevLen > 0) {
+			// Häufigster Fall beim Schreiben: nur hinten neue Striche angehängt → inkrementell nachführen.
+			let prefixSame = true;
+			for (let i = 0; i < prevLen; i++) {
+				if (cur[i] !== list[i]) {
+					prefixSame = false;
+					break;
+				}
+			}
+			if (prefixSame) {
+				this.ensureCapacity(nextLen);
+				for (let i = prevLen; i < nextLen; i++) {
+					const s = list[i];
+					cur.push(s);
+					this.insert(i, s);
+				}
+				return true;
+			}
 		}
 		this.build(list);
 		return true;
@@ -42,28 +71,56 @@ export class StrokeIndex {
 		return this.strokes;
 	}
 
+	private ensureCapacity(n: number) {
+		if (this.stamp.length >= n) return;
+		const cap = Math.max(64, n * 2);
+		const growF = (old: Float32Array) => {
+			const next = new Float32Array(cap);
+			next.set(old);
+			return next;
+		};
+		const nextStamp = new Uint32Array(cap);
+		nextStamp.set(this.stamp);
+		this.stamp = nextStamp;
+		this.bMinX = growF(this.bMinX);
+		this.bMaxX = growF(this.bMaxX);
+		this.bMinY = growF(this.bMinY);
+		this.bMaxY = growF(this.bMaxY);
+	}
+
+	private insert(i: number, s: Stroke) {
+		const b = strokeBounds(s);
+		this.bMinX[i] = b.minX;
+		this.bMaxX[i] = b.maxX;
+		this.bMinY[i] = b.minY;
+		this.bMaxY[i] = b.maxY;
+		const loY = Math.max(0, Math.floor(b.minY / BAND_Y));
+		const hiY = Math.floor(b.maxY / BAND_Y);
+		const loX = Math.max(0, Math.floor(b.minX / BAND_X) + X_BIAS);
+		const hiX = Math.floor(b.maxX / BAND_X) + X_BIAS;
+		if (!(hiY >= loY && hiX >= loX) || hiX >= MAX_X_COL || (hiY - loY + 1) * (hiX - loX + 1) > MAX_CELLS) {
+			this.wide.push(i);
+			return;
+		}
+		for (let y = loY; y <= hiY; y++) {
+			let row = this.rows[y];
+			if (!row) this.rows[y] = row = [];
+			for (let x = loX; x <= hiX; x++) {
+				let cell = row[x];
+				if (!cell) row[x] = cell = [];
+				cell.push(i);
+			}
+		}
+	}
+
 	private build(list: readonly Stroke[]) {
 		this.strokes = list.slice();
-		this.bands = [];
+		this.rows = [];
 		this.wide = [];
-		if (this.stamp.length < list.length) this.stamp = new Uint32Array(Math.max(64, list.length * 2));
+		this.ensureCapacity(list.length);
 		this.stamp.fill(0);
 		this.gen = 0;
-		for (let i = 0; i < list.length; i++) {
-			const b = strokeBounds(list[i]);
-			const lo = Math.max(0, Math.floor(b.minY / BAND));
-			const hi = Math.floor(b.maxY / BAND);
-			if (!(hi >= lo)) {
-				// NaN o. Ä.: immer prüfen (die genaue Abfrage entscheidet)
-				this.wide.push(i);
-				continue;
-			}
-			if (hi - lo > MAX_BANDS) {
-				this.wide.push(i);
-				continue;
-			}
-			for (let k = lo; k <= hi; k++) (this.bands[k] ??= []).push(i);
-		}
+		for (let i = 0; i < list.length; i++) this.insert(i, list[i]);
 	}
 
 	/**
@@ -71,6 +128,31 @@ export class StrokeIndex {
 	 * Gleiche Bedingung wie vorher der Filter über alle Striche.
 	 */
 	query(top: number, bottom: number, left = -Infinity, right = Infinity): Stroke[] {
+		const rows = this.rows;
+		const loY = Math.max(0, Math.floor(top / BAND_Y));
+		const hiY = Math.min(rows.length - 1, Math.max(0, Math.floor(bottom / BAND_Y)));
+		const finiteX = Number.isFinite(left) && Number.isFinite(right);
+		const loX = finiteX ? Math.max(0, Math.floor(left / BAND_X) + X_BIAS) : 0;
+		const hiX = finiteX ? Math.max(0, Math.floor(right / BAND_X) + X_BIAS) : Infinity;
+
+		const minX = this.bMinX;
+		const maxX = this.bMaxX;
+		const minY = this.bMinY;
+		const maxY = this.bMaxY;
+		const strokes = this.strokes;
+
+		// Einzelzellen-Schnellpfad (Live-Strich-Spitze, Radierer, Hover): Indizes sind bereits eindeutig & sortiert.
+		if (loY === hiY && loX === hiX && this.wide.length === 0) {
+			const cell = rows[loY]?.[loX];
+			if (!cell) return [];
+			const res: Stroke[] = [];
+			for (let j = 0; j < cell.length; j++) {
+				const i = cell[j];
+				if (maxY[i] >= top && minY[i] <= bottom && maxX[i] >= left && minX[i] <= right) res.push(strokes[i]);
+			}
+			return res;
+		}
+
 		const out: number[] = [];
 		if (++this.gen === 0xffffffff) {
 			this.stamp.fill(0);
@@ -81,21 +163,24 @@ export class StrokeIndex {
 		const take = (i: number) => {
 			if (stamp[i] === gen) return;
 			stamp[i] = gen;
-			const b = strokeBounds(this.strokes[i]);
-			if (b.maxY < top || b.minY > bottom) return;
-			if (b.maxX < left || b.minX > right) return;
+			if (maxY[i] < top || minY[i] > bottom || maxX[i] < left || minX[i] > right) return;
 			out.push(i);
 		};
-		const lo = Math.max(0, Math.floor(top / BAND));
-		// Striche oberhalb von 0 stehen in Band 0 (bzw. in `wide`), daher auch negative Bereiche auf Band 0 abbilden.
-		const hi = Math.min(this.bands.length - 1, Math.max(0, Math.floor(bottom / BAND)));
-		for (let k = lo; k <= hi; k++) {
-			const band = this.bands[k];
-			if (band) for (const i of band) take(i);
+
+		for (let y = loY; y <= hiY; y++) {
+			const row = rows[y];
+			if (!row) continue;
+			const endX = Math.min(row.length - 1, hiX);
+			for (let x = loX; x <= endX; x++) {
+				const cell = row[x];
+				if (cell) for (let j = 0; j < cell.length; j++) take(cell[j]);
+			}
 		}
-		for (const i of this.wide) take(i);
-		out.sort((a, b) => a - b);
-		return out.map((i) => this.strokes[i]);
+		for (let j = 0; j < this.wide.length; j++) take(this.wide[j]);
+		if (out.length > 1) out.sort((a, b) => a - b);
+		const res: Stroke[] = new Array(out.length);
+		for (let j = 0; j < out.length; j++) res[j] = strokes[out[j]];
+		return res;
 	}
 }
 

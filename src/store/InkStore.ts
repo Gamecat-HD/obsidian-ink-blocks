@@ -209,7 +209,7 @@ export class InkStore {
 		await this.plugin.app.vault.process(file, (data) => {
 			if (data !== entry.lastWritten) {
 				try {
-					const remote = reuseStrokes(entry.doc.strokes, decodeInk(data));
+					const remote = reuseStrokes(entry.doc.strokes, decodeInk(data, entry.doc.strokes));
 					const after = new Set(remote.strokes.map((s) => s.id));
 					historyInvalid = entry.base.strokes.some((s) => !after.has(s.id));
 					entry.doc = mergeInk(entry.base, entry.doc, remote);
@@ -248,7 +248,7 @@ export class InkStore {
 		let remote: InkData;
 		try {
 			// Unveränderte Striche behalten ihr Objekt (Pfad-Cache, Kacheln malen nur Neues neu)
-			remote = reuseStrokes(entry.doc.strokes, decodeInk(text));
+			remote = reuseStrokes(entry.doc.strokes, decodeInk(text, entry.doc.strokes));
 		} catch (e) {
 			console.warn(`[ink-blocks] ${file.path}: externe Änderung nicht lesbar, wird ignoriert`, e);
 			return;
@@ -325,12 +325,18 @@ export class InkStore {
 		};
 
 		const slice = timeSlicer();
-		for (const note of vault.getMarkdownFiles()) {
-			await slice();
-			const text = await vault.cachedRead(note);
-			if (!text.includes(needle) || !text.includes("ink")) continue;
-			await vault.process(note, (data) => rewrite(data, note.path));
-		}
+		const notes = vault.getMarkdownFiles();
+		let idx = 0;
+		const worker = async () => {
+			while (idx < notes.length) {
+				const note = notes[idx++];
+				await slice();
+				const text = await vault.cachedRead(note);
+				if (!text.includes(needle) || !text.includes("ink")) continue;
+				await vault.process(note, (data) => rewrite(data, note.path));
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(32, notes.length) }, worker));
 	}
 }
 

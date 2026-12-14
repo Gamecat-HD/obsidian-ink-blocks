@@ -30,6 +30,7 @@ export interface BlameHost {
 	readonly docScale: number;
 	toDoc(clientX: number, clientY: number): { x: number; y: number };
 	isHidden(id: string): boolean;
+	strokesIn?(top: number, bottom: number, left: number, right: number): Stroke[];
 }
 
 export class BlameLayer {
@@ -45,6 +46,7 @@ export class BlameLayer {
 	private focused: number | null = null;
 	private lastW = 0;
 	private lastH = 0;
+	private legendKey = "";
 
 	constructor(private readonly host: BlameHost) {
 		this.svg = host.el.appendChild(document.createElementNS(SVG_NS, "svg"));
@@ -139,6 +141,14 @@ export class BlameLayer {
 			if (prev === undefined || (ts !== null && (prev === null || ts > prev))) latest.set(i, ts);
 		}
 		const order = [...count.keys()].sort((a, b) => (latest.get(b) ?? 0) - (latest.get(a) ?? 0));
+		let key = "";
+		for (const i of order) {
+			const a = blame.authors[i];
+			const ts = latest.get(i) ?? null;
+			key += `${i}|${a.name}|${a.color}|${a.device ?? ""}|${a.you ? 1 : 0}|${count.get(i)}|${ts ?? ""}\n`;
+		}
+		if (key === this.legendKey) return;
+		this.legendKey = key;
 		this.legend.empty();
 		this.legend.toggleClass("is-empty", order.length === 0);
 		for (const i of order) {
@@ -187,7 +197,7 @@ export class BlameLayer {
 		if (!blame) return;
 		const { x, y } = this.host.toDoc(e.clientX, e.clientY);
 		const r = 6 / (this.host.docScale || 1);
-		const strokes = this.host.data.strokes;
+		const strokes = this.host.strokesIn ? this.host.strokesIn(y - r, y + r, x - r, x + r) : this.host.data.strokes;
 		let hit: Stroke | null = null;
 		// oberster Strich zuerst
 		for (let k = strokes.length - 1; k >= 0; k--) {
@@ -221,6 +231,7 @@ export class BlameLayer {
 		this.groups.clear();
 		this.paths.clear();
 		this.focused = null;
+		this.legendKey = "";
 	}
 
 	destroy() {
@@ -233,6 +244,9 @@ export class BlameLayer {
 	}
 }
 
+const fmtDate = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit" });
+const fmtDateTime = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
 /** „jetzt“, „vor 5 Min.“, „vor 3 Std.“, „gestern“, „vor 4 Tagen“, sonst Datum. */
 export function relativeTime(ts: number, now = Date.now()): string {
 	const s = Math.max(0, (now - ts) / 1000);
@@ -242,9 +256,9 @@ export function relativeTime(ts: number, now = Date.now()): string {
 	const days = Math.floor(s / 86400);
 	if (days === 1) return "gestern";
 	if (days < 7) return `vor ${days} Tagen`;
-	return new Date(ts).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" });
+	return fmtDate.format(ts);
 }
 
 function formatTime(ts: number): string {
-	return new Date(ts).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+	return fmtDateTime.format(ts);
 }

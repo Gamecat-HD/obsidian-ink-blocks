@@ -1,13 +1,20 @@
 import type { Stroke } from "../model/ink-format";
 import { strokeBounds } from "../model/ops";
 
-/** Abstand Punkt → Strecke. */
-export function pointSegmentDistance(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+/** Quadrat des Abstands Punkt → Strecke (spart Math.hypot/sqrt in inneren Schleifen). */
+function pointSegmentDist2(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
 	const dx = bx - ax;
 	const dy = by - ay;
 	const len2 = dx * dx + dy * dy;
 	const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
-	return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+	const ex = px - (ax + t * dx);
+	const ey = py - (ay + t * dy);
+	return ex * ex + ey * ey;
+}
+
+/** Abstand Punkt → Strecke. */
+export function pointSegmentDistance(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+	return Math.sqrt(pointSegmentDist2(px, py, ax, ay, bx, by));
 }
 
 function segmentsIntersect(
@@ -21,36 +28,50 @@ function segmentsIntersect(
 	return d1 * d2 < 0 && d3 * d4 < 0;
 }
 
-/** Minimaler Abstand zweier Strecken. */
-export function segmentDistance(
+function segmentDist2(
 	ax: number, ay: number, bx: number, by: number,
 	cx: number, cy: number, dx: number, dy: number,
 ): number {
 	if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
 	return Math.min(
-		pointSegmentDistance(ax, ay, cx, cy, dx, dy),
-		pointSegmentDistance(bx, by, cx, cy, dx, dy),
-		pointSegmentDistance(cx, cy, ax, ay, bx, by),
-		pointSegmentDistance(dx, dy, ax, ay, bx, by),
+		pointSegmentDist2(ax, ay, cx, cy, dx, dy),
+		pointSegmentDist2(bx, by, cx, cy, dx, dy),
+		pointSegmentDist2(cx, cy, ax, ay, bx, by),
+		pointSegmentDist2(dx, dy, ax, ay, bx, by),
 	);
+}
+
+/** Minimaler Abstand zweier Strecken. */
+export function segmentDistance(
+	ax: number, ay: number, bx: number, by: number,
+	cx: number, cy: number, dx: number, dy: number,
+): number {
+	return Math.sqrt(segmentDist2(ax, ay, bx, by, cx, cy, dx, dy));
 }
 
 /** Trifft die Radierer-Strecke (x1,y1)→(x2,y2) mit Radius `radius` den Strich? */
 export function eraserHits(stroke: Stroke, x1: number, y1: number, x2: number, y2: number, radius: number): boolean {
 	const b = strokeBounds(stroke);
-	if (
-		Math.max(x1, x2) + radius < b.minX ||
-		Math.min(x1, x2) - radius > b.maxX ||
-		Math.max(y1, y2) + radius < b.minY ||
-		Math.min(y1, y2) - radius > b.maxY
-	) {
+	const minX = x1 < x2 ? x1 : x2;
+	const maxX = x1 > x2 ? x1 : x2;
+	const minY = y1 < y2 ? y1 : y2;
+	const maxY = y1 > y2 ? y1 : y2;
+	if (maxX + radius < b.minX || minX - radius > b.maxX || maxY + radius < b.minY || minY - radius > b.maxY) {
 		return false;
 	}
-	const tolerance = radius + stroke.size / 2;
+	const tol = radius + stroke.size / 2;
+	const tol2 = tol * tol;
 	const p = stroke.points;
-	if (p.length === 3) return pointSegmentDistance(p[0], p[1], x1, y1, x2, y2) <= tolerance;
+	if (p.length === 3) return pointSegmentDist2(p[0], p[1], x1, y1, x2, y2) <= tol2;
 	for (let i = 3; i < p.length; i += 3) {
-		if (segmentDistance(x1, y1, x2, y2, p[i - 3], p[i - 2], p[i], p[i + 1]) <= tolerance) return true;
+		const ax = p[i - 3];
+		const ay = p[i - 2];
+		const bx = p[i];
+		const by = p[i + 1];
+		// Segment-AABB-Vorprüfung spart 4 Projektionen für entfernte Segmente.
+		if ((ax > bx ? ax : bx) + tol < minX || (ax < bx ? ax : bx) - tol > maxX) continue;
+		if ((ay > by ? ay : by) + tol < minY || (ay < by ? ay : by) - tol > maxY) continue;
+		if (segmentDist2(x1, y1, x2, y2, ax, ay, bx, by) <= tol2) return true;
 	}
 	return false;
 }
@@ -67,13 +88,14 @@ export function splitStroke(
 	newId: () => string,
 ): Stroke[] | null {
 	if (!eraserHits(stroke, x1, y1, x2, y2, radius)) return null;
-	const tolerance = radius + stroke.size * 0.4;
+	const tol = radius + stroke.size * 0.4;
+	const tol2 = tol * tol;
 	const p = densify(stroke.points, Math.max(0.5, radius / 2));
-	const keep: boolean[] = [];
+	const keep: boolean[] = new Array(p.length / 3);
 	let removedAny = false;
-	for (let i = 0; i < p.length; i += 3) {
-		const hit = pointSegmentDistance(p[i], p[i + 1], x1, y1, x2, y2) <= tolerance;
-		keep.push(!hit);
+	for (let i = 0, j = 0; i < p.length; i += 3, j++) {
+		const hit = pointSegmentDist2(p[i], p[i + 1], x1, y1, x2, y2) <= tol2;
+		keep[j] = !hit;
 		if (hit) removedAny = true;
 	}
 	if (!removedAny) return null;

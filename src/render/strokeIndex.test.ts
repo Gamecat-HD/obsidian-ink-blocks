@@ -76,6 +76,22 @@ describe("StrokeIndex", () => {
 		for (let i = 0; i < 1000; i++) index.query(0, 100);
 		expect(index.query(-1e9, 1e9)).toEqual(list);
 	});
+
+	it("inkrementelles Anhängen und negative X-Koordinaten liefern identische Ergebnisse", () => {
+		const index = new StrokeIndex();
+		const list = randomStrokes(50, 99);
+		index.sync(list);
+		const extra: Stroke[] = [
+			{ id: "negX", tool: "pen", color: 0, size: 3, points: [-50, 20, 0.5, -10, 30, 0.5] },
+			{ id: "farX", tool: "pen", color: 0, size: 3, points: [800, 200, 0.5, 820, 210, 0.5] },
+		];
+		const grown = [...list, ...extra];
+		expect(index.sync(grown)).toBe(true);
+		expect(index.sync(grown)).toBe(false);
+		expect(index.query(0, 50, -60, 0)).toEqual([extra[0]]);
+		expect(index.query(195, 215, 795, 825)).toContain(extra[1]);
+		expect(index.query(-1e9, 1e9)).toEqual(grown);
+	});
 });
 
 describe("strokeDiff", () => {

@@ -124,7 +124,10 @@ export function outlineChange(prev: number[][], next: number[][]): Bounds | "sam
 }
 
 export function outlinePath(points: number[], style: StrokeStyle, last: boolean): Path2D {
-	return new Path2D(outlineSvg(points, style, last));
+	if (style.tool === "tape") return new Path2D(tapeSvg(points, style.size));
+	const path = new Path2D();
+	outlineToPath(getStroke(triples(points), strokeOptions(style, last)), path);
+	return path;
 }
 
 const pathCache = new WeakMap<Stroke, Path2D>();

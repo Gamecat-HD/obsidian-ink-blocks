@@ -83,9 +83,15 @@ export function buildCharLm(lines: Iterable<string>, alphabet: string, options: 
 	return { order, base, vocab: codes.size, counts, hist };
 }
 
+const maxHistCache = new WeakMap<CharLmData, number>();
+
 /** Historie um ein Zeichen verlängern und auf `order − 1` Zeichen kürzen. */
 export function extendHistory(lm: CharLmData, h: number, code: number): number {
-	const max = lm.base ** (lm.order - 1);
+	let max = maxHistCache.get(lm);
+	if (max === undefined) {
+		max = lm.base ** (lm.order - 1);
+		maxHistCache.set(lm, max);
+	}
 	return ((h * lm.base) % max) + code;
 }
 

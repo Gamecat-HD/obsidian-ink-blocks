@@ -28,6 +28,8 @@ interface Beam {
 	h: number;
 	/** zuletzt angehängte Klasse (0 = keine) */
 	last: number;
+	/** Vorberechneter Sortier-Score (vermeidet O(N log N) logAdd-Aufrufe beim Beschneiden) */
+	score: number;
 }
 
 const NEG = -Infinity;
@@ -48,6 +50,7 @@ const V4_CHARS = /[0-9./]/;
  * Sprachmodell, sondern ein Zeichensatz – Ziffern bzw. Hex-Ziffern, Trenner, Leerzeichen am Ende.
  */
 export function tokenMode(word: string): "ipv4" | "ipv6" | null {
+	if (word.indexOf(".") === -1 && word.indexOf(":") === -1) return null;
 	if (IPV4.test(word)) return "ipv4";
 	if (IPV6.test(word) || (IPV6_START.test(word) && /\d/.test(word))) return "ipv6";
 	return null;
@@ -102,67 +105,103 @@ export function ctcBeamCandidates(
 	const codes = alphabetCodes(alphabet);
 	const space = codes.get(" ") ?? 0;
 
-	// Zeichen-Score für das Anhängen von Klasse k an einen Präfix (gecacht je Präfix + Klasse)
-	const scoreCache = new Map<string, number>();
-	const charScore = (beam: Beam, k: number): number => {
-		const key = `${beam.text}\u0000${k}`;
-		const cached = scoreCache.get(key);
-		if (cached !== undefined) return cached;
-		const s = appendScore(beam.text, beam.h, k, chars, { alpha, beta, lm, grammar });
-		scoreCache.set(key, s);
-		return s;
-	};
+	// Zeichen-Klassen für IPv4/IPv6 einmalig vorberechnen statt Regex je (Beam, Klasse)
+	const okV4 = new Uint8Array(C);
+	const okV6 = new Uint8Array(C);
+	for (let k = 1; k < C; k++) {
+		const ch = chars[k - 1] ?? "";
+		if (ch === " " || V4_CHARS.test(ch)) okV4[k] = 1;
+		if (ch === " " || HEX_CHARS.test(ch)) okV6[k] = 1;
+	}
+	const addrOkScore = alpha * ADDR_ALLOWED + beta;
+	const addrPenScore = alpha * ADDR_PENALTY + beta;
+	// Numerischer Cache für α·lmLogProb(lm, h, k) + β: hängt nur von (h, k) ab (h·B + k < 2^53), keine String-Keys.
+	const lmBase = lm?.base ?? 0;
+	const lmCache = lm ? new Map<number, number>() : null;
 
-	let beams: Beam[] = [{ text: "", pb: 0, pnb: NEG, lm: 0, h: space, last: 0 }];
+	let beams: Beam[] = [{ text: "", pb: 0, pnb: NEG, lm: 0, h: space, last: 0, score: 0 }];
 	const logp = new Float64Array(C);
+	const cands: number[] = [];
 	let probSum = 0;
 	for (let t = 0; t < steps; t++) {
 		// log-softmax des Frames
 		const base = t * C;
 		let max = -Infinity;
-		for (let c = 0; c < C; c++) max = Math.max(max, data[base + c]);
+		for (let c = 0; c < C; c++) {
+			const v = data[base + c];
+			if (v > max) max = v;
+		}
 		let denom = 0;
 		for (let c = 0; c < C; c++) denom += Math.exp(data[base + c] - max);
 		const logZ = max + Math.log(denom);
 		for (let c = 0; c < C; c++) logp[c] = data[base + c] - logZ;
 		probSum += 1 / denom;
 		const floor = max - logZ - prune;
-		const cands: number[] = [];
+		cands.length = 0;
 		for (let c = 0; c < C; c++) if (c !== blank && logp[c] >= floor) cands.push(c);
 
 		const next = new Map<string, Beam>();
 		const get = (text: string, from: Beam, k: number, lmScore: number): Beam => {
 			let b = next.get(text);
 			if (!b) {
-				b = { text, pb: NEG, pnb: NEG, lm: lmScore, h: k && lm ? extendHistory(lm, from.h, k) : from.h, last: k || from.last };
+				b = { text, pb: NEG, pnb: NEG, lm: lmScore, h: k && lm ? extendHistory(lm, from.h, k) : from.h, last: k || from.last, score: 0 };
 				next.set(text, b);
 			}
 			return b;
 		};
-		for (const beam of beams) {
+		for (let bi = 0; bi < beams.length; bi++) {
+			const beam = beams[bi];
 			const total = logAdd(beam.pb, beam.pnb);
 			// Blank: Präfix bleibt, endet jetzt auf Blank
 			const same = get(beam.text, beam, 0, beam.lm);
 			same.pb = logAdd(same.pb, total + logp[blank]);
 			// Wiederholung des letzten Zeichens ohne Blank dazwischen: Präfix bleibt
 			if (beam.last) same.pnb = logAdd(same.pnb, beam.pnb + logp[beam.last]);
-			for (const k of cands) {
+			// Wortmodus einmal pro Beam statt je Kandidaten-Klasse bestimmen
+			const mode = grammar ? tokenMode(beam.text.slice(beam.text.lastIndexOf(" ") + 1)) : null;
+			const modeTable = mode === "ipv6" ? okV6 : mode === "ipv4" ? okV4 : null;
+			const hBase = beam.h * lmBase;
+			const emptyOrSpace = beam.text === "" || beam.text.endsWith(" ");
+			for (let ci = 0; ci < cands.length; ci++) {
+				const k = cands[ci];
 				const ch = chars[k - 1] ?? "";
 				// Leerzeichen am Anfang und doppelte Leerzeichen erzeugen keinen neuen Präfix
-				if (ch === " " && (beam.text === "" || beam.text.endsWith(" "))) {
+				if (ch === " " && emptyOrSpace) {
 					same.pnb = logAdd(same.pnb, total + logp[k]);
 					continue;
 				}
 				const p = k === beam.last ? beam.pb + logp[k] : total + logp[k];
 				if (p === NEG) continue;
-				const ext = get(beam.text + ch, beam, k, beam.lm + charScore(beam, k));
+				const extText = beam.text + ch;
+				let ext = next.get(extText);
+				if (!ext) {
+					let addScore: number;
+					if (modeTable) {
+						addScore = modeTable[k] ? addrOkScore : addrPenScore;
+					} else if (lmCache && lm) {
+						const ck = hBase + k;
+						let cached = lmCache.get(ck);
+						if (cached === undefined) {
+							cached = alpha * lmLogProb(lm, beam.h, k) + beta;
+							lmCache.set(ck, cached);
+						}
+						addScore = cached;
+					} else {
+						addScore = beta;
+					}
+					ext = { text: extText, pb: NEG, pnb: NEG, lm: beam.lm + addScore, h: lm ? extendHistory(lm, beam.h, k) : beam.h, last: k, score: 0 };
+					next.set(extText, ext);
+				}
 				ext.pnb = logAdd(ext.pnb, p);
 			}
 		}
-		beams = [...next.values()];
+		beams = Array.from(next.values());
 		if (beams.length > width) {
-			const score = (b: Beam) => logAdd(b.pb, b.pnb) + b.lm;
-			beams.sort((a, b) => score(b) - score(a));
+			for (let i = 0; i < beams.length; i++) {
+				const b = beams[i];
+				b.score = logAdd(b.pb, b.pnb) + b.lm;
+			}
+			beams.sort((a, b) => b.score - a.score);
 			beams.length = width;
 		}
 	}
@@ -237,12 +276,17 @@ export function ctcLogLikelihood(
 	const ext = Array.from({ length: L }, (_, i) => (i % 2 ? labels[(i - 1) / 2] : blank));
 	if (T <= 0) return labels.length ? NEG : 0;
 	let alphaPrev = new Float64Array(L).fill(NEG);
+	let alphaCur = new Float64Array(L);
 	const lp = (t: number, c: number, logZ: number) => data[t * C + c] - logZ;
 	const frameZ = (t: number) => {
+		const base = t * C;
 		let max = -Infinity;
-		for (let c = 0; c < C; c++) max = Math.max(max, data[t * C + c]);
+		for (let c = 0; c < C; c++) {
+			const v = data[base + c];
+			if (v > max) max = v;
+		}
 		let sum = 0;
-		for (let c = 0; c < C; c++) sum += Math.exp(data[t * C + c] - max);
+		for (let c = 0; c < C; c++) sum += Math.exp(data[base + c] - max);
 		return max + Math.log(sum);
 	};
 	let z = frameZ(0);
@@ -250,7 +294,7 @@ export function ctcLogLikelihood(
 	if (L > 1) alphaPrev[1] = lp(0, ext[1], z);
 	for (let t = 1; t < T; t++) {
 		z = frameZ(t);
-		const cur = new Float64Array(L).fill(NEG);
+		alphaCur.fill(NEG);
 		// Nur Zustände, die vom Ende aus noch erreichbar sind bzw. vom Anfang her erreicht wurden.
 		const lo = Math.max(0, L - 2 * (T - t));
 		const hi = Math.min(L - 1, 2 * t + 1);
@@ -258,9 +302,11 @@ export function ctcLogLikelihood(
 			let a = alphaPrev[s];
 			if (s > 0) a = logAdd(a, alphaPrev[s - 1]);
 			if (s > 1 && ext[s] !== blank && ext[s] !== ext[s - 2]) a = logAdd(a, alphaPrev[s - 2]);
-			if (a !== NEG) cur[s] = a + lp(t, ext[s], z);
+			if (a !== NEG) alphaCur[s] = a + lp(t, ext[s], z);
 		}
-		alphaPrev = cur;
+		const tmp = alphaPrev;
+		alphaPrev = alphaCur;
+		alphaCur = tmp;
 	}
 	return L > 1 ? logAdd(alphaPrev[L - 1], alphaPrev[L - 2]) : alphaPrev[0];
 }

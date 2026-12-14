@@ -33,28 +33,46 @@ const STRAY_FACTOR = 1;
 
 const DEFAULTS: SegmentOptions = { maxAspect: 16, gapFactor: 1.5 };
 
-export function boxOf(strokes: Stroke[]): Box {
+const strokeBoxCache = new WeakMap<Stroke, Box>();
+
+function strokeBox(s: Stroke): Box {
+	let b = strokeBoxCache.get(s);
+	if (b) return b;
 	let minX = Infinity;
 	let minY = Infinity;
 	let maxX = -Infinity;
 	let maxY = -Infinity;
-	for (const s of strokes) {
-		const p = s.points;
-		for (let i = 0; i < p.length; i += 3) {
-			if (p[i] < minX) minX = p[i];
-			if (p[i] > maxX) maxX = p[i];
-			if (p[i + 1] < minY) minY = p[i + 1];
-			if (p[i + 1] > maxY) maxY = p[i + 1];
-		}
+	const p = s.points;
+	for (let i = 0; i < p.length; i += 3) {
+		const x = p[i];
+		const y = p[i + 1];
+		if (x < minX) minX = x;
+		if (x > maxX) maxX = x;
+		if (y < minY) minY = y;
+		if (y > maxY) maxY = y;
+	}
+	b = { minX, minY, maxX, maxY };
+	strokeBoxCache.set(s, b);
+	return b;
+}
+
+export function boxOf(strokes: Stroke[]): Box {
+	if (strokes.length === 1) return strokeBox(strokes[0]);
+	let minX = Infinity;
+	let minY = Infinity;
+	let maxX = -Infinity;
+	let maxY = -Infinity;
+	for (let i = 0; i < strokes.length; i++) {
+		const b = strokeBox(strokes[i]);
+		if (b.minX < minX) minX = b.minX;
+		if (b.maxX > maxX) maxX = b.maxX;
+		if (b.minY < minY) minY = b.minY;
+		if (b.maxY > maxY) maxY = b.maxY;
 	}
 	return { minX, minY, maxX, maxY };
 }
 
 const height = (b: Box) => b.maxY - b.minY;
-const median = (xs: number[]) => {
-	const s = [...xs].sort((a, b) => a - b);
-	return s.length ? s[Math.floor(s.length / 2)] : 0;
-};
 
 function makeSegment(strokes: Stroke[]): Segment {
 	return { strokes, box: boxOf(strokes), key: fnv1a(strokes.map((s) => s.id).sort().join(",")) };
@@ -62,11 +80,15 @@ function makeSegment(strokes: Stroke[]): Segment {
 
 /** Typische Höhe eines Buchstabens/Wortteils – Bezug für Zeilenabstand, Lücken und Rastergröße. */
 export function referenceHeight(strokes: Stroke[]): number {
-	const heights = strokes.map((s) => height(boxOf([s]))).filter((h) => h > 0);
+	const heights: number[] = [];
+	for (let i = 0; i < strokes.length; i++) {
+		const h = height(strokeBox(strokes[i]));
+		if (h > 0) heights.push(h);
+	}
 	if (!heights.length) return 10;
-	const sorted = [...heights].sort((a, b) => a - b);
+	heights.sort((a, b) => a - b);
 	// Pünktchen und Kommas (unteres Viertel) nicht mitzählen
-	return Math.max(4, median(sorted.slice(Math.floor(sorted.length / 4))));
+	return Math.max(4, heights[Math.floor((heights.length + Math.floor(heights.length / 4)) / 2)]);
 }
 
 interface Line {
@@ -81,30 +103,46 @@ export function segmentLines(all: Stroke[], options: Partial<SegmentOptions> = {
 	const strokes = all.filter((s) => s.tool === "pen" && !s.shape && s.points.length);
 	if (!strokes.length) return [];
 	const H = referenceHeight(strokes);
-	const boxes = new Map(strokes.map((s) => [s, boxOf([s])]));
-	const isSmall = (s: Stroke) => height(boxes.get(s)!) < 0.3 * H && boxes.get(s)!.maxX - boxes.get(s)!.minX < 0.6 * H;
+	const isSmall = (s: Stroke) => {
+		const b = strokeBox(s);
+		return b.maxY - b.minY < 0.3 * H && b.maxX - b.minX < 0.6 * H;
+	};
 	const cy = (b: Box) => (b.minY + b.maxY) / 2;
 
 	const lines: Line[] = [];
-	const big = strokes.filter((s) => !isSmall(s)).sort((a, b) => cy(boxes.get(a)!) - cy(boxes.get(b)!));
-	for (const s of big) {
-		const b = boxes.get(s)!;
+	const big: Stroke[] = [];
+	const small: Stroke[] = [];
+	for (let i = 0; i < strokes.length; i++) {
+		const s = strokes[i];
+		if (isSmall(s)) small.push(s);
+		else big.push(s);
+	}
+	big.sort((a, b) => cy(strokeBox(a)) - cy(strokeBox(b)));
+	for (let i = 0; i < big.length; i++) {
+		const s = big[i];
+		const b = strokeBox(s);
+		const bCy = cy(b);
+		const bH = b.maxY - b.minY;
 		let best: Line | null = null;
 		let bestScore = 0;
-		for (const line of lines) {
+		// `big` ist nach cy sortiert → rückwärts suchen trifft die passende Zeile meist in 1–2 Schritten.
+		for (let li = lines.length - 1; li >= 0; li--) {
+			const line = lines[li];
 			const overlap = Math.min(b.maxY, line.maxY) - Math.max(b.minY, line.minY);
-			const ratio = overlap / Math.max(1e-6, Math.min(height(b), line.maxY - line.minY) || H);
-			const close = Math.abs(cy(b) - (line.minY + line.maxY) / 2) < 0.5 * H;
+			const ratio = overlap / Math.max(1e-6, Math.min(bH, line.maxY - line.minY) || H);
+			const close = Math.abs(bCy - (line.minY + line.maxY) / 2) < 0.5 * H;
 			const score = Math.max(ratio, close ? 0.5 : 0);
 			if (score >= 0.5 && score > bestScore) {
 				best = line;
 				bestScore = score;
 			}
+			// Deutlich oberhalb dieser Zeile: frühere Zeilen sind noch weiter oben.
+			if (line.maxY < b.minY && bCy - (line.minY + line.maxY) / 2 >= 1.5 * H) break;
 		}
 		if (best) {
 			best.strokes.push(s);
-			best.minY = Math.min(best.minY, b.minY);
-			best.maxY = Math.max(best.maxY, b.maxY);
+			if (b.minY < best.minY) best.minY = b.minY;
+			if (b.maxY > best.maxY) best.maxY = b.maxY;
 		} else {
 			lines.push({ strokes: [s], minY: b.minY, maxY: b.maxY });
 		}
@@ -113,15 +151,17 @@ export function segmentLines(all: Stroke[], options: Partial<SegmentOptions> = {
 	// Kleine Striche (i-Punkte, Umlaut-Punkte, Kommas) zur nächstgelegenen Zeile; bei Gleichstand die untere.
 	// Liegt ein kleiner Strich weiter als eine Zeilenhöhe von jeder Zeile weg, ist er ein versehentlicher Tupfer:
 	// mitgenommen würde er die Box der Zeile aufblähen und die ganze Zeile beim Rastern stauchen.
-	for (const s of strokes.filter(isSmall)) {
-		const y = cy(boxes.get(s)!);
+	for (let i = 0; i < small.length; i++) {
+		const s = small[i];
+		const y = cy(strokeBox(s));
 		if (!lines.length) {
 			lines.push({ strokes: [s], minY: y, maxY: y });
 			continue;
 		}
 		let best = lines[0];
 		let bestDist = Infinity;
-		for (const line of lines) {
+		for (let li = 0; li < lines.length; li++) {
+			const line = lines[li];
 			const d = y < line.minY ? line.minY - y : y > line.maxY ? (y - line.maxY) * 1.5 : 0;
 			if (d < bestDist || (d === bestDist && line.minY > best.minY)) {
 				best = line;
@@ -133,51 +173,53 @@ export function segmentLines(all: Stroke[], options: Partial<SegmentOptions> = {
 	}
 
 	lines.sort((a, b) => a.minY - b.minY);
-	return lines.map((line) => splitLine(line.strokes, boxes, Math.max(H, line.maxY - line.minY), opts));
+	return lines.map((line) => splitLine(line.strokes, Math.max(H, line.maxY - line.minY), opts));
 }
 
-function splitLine(strokes: Stroke[], boxes: Map<Stroke, Box>, lineHeight: number, opts: SegmentOptions): Segment[] {
-	const sorted = [...strokes].sort((a, b) => boxes.get(a)!.minX - boxes.get(b)!.minX);
+function splitLine(strokes: Stroke[], lineHeight: number, opts: SegmentOptions): Segment[] {
+	const sorted = [...strokes].sort((a, b) => strokeBox(a).minX - strokeBox(b).minX);
 	const groups: Stroke[][] = [];
 	let current: Stroke[] = [];
 	let right = -Infinity;
-	for (const s of sorted) {
-		const b = boxes.get(s)!;
+	for (let i = 0; i < sorted.length; i++) {
+		const s = sorted[i];
+		const b = strokeBox(s);
 		if (current.length && b.minX - right > opts.gapFactor * lineHeight) {
 			groups.push(current);
 			current = [];
 			right = -Infinity;
 		}
 		current.push(s);
-		right = Math.max(right, b.maxX);
+		if (b.maxX > right) right = b.maxX;
 	}
 	if (current.length) groups.push(current);
-	return groups.flatMap((g) => splitWide(g, boxes, lineHeight, opts));
+	return groups.flatMap((g) => splitWide(g, lineHeight, opts));
 }
 
 /** Zu breite Segmente an der größten Lücke nahe der Mitte teilen (rekursiv). */
-function splitWide(strokes: Stroke[], boxes: Map<Stroke, Box>, H: number, opts: SegmentOptions): Segment[] {
+function splitWide(strokes: Stroke[], H: number, opts: SegmentOptions): Segment[] {
 	const seg = makeSegment(strokes);
 	const h = Math.max(height(seg.box), H);
 	if ((seg.box.maxX - seg.box.minX) / h <= opts.maxAspect || strokes.length < 2) return [seg];
-	const sorted = [...strokes].sort((a, b) => boxes.get(a)!.minX - boxes.get(b)!.minX);
+	const sorted = [...strokes].sort((a, b) => strokeBox(a).minX - strokeBox(b).minX);
 	const mid = (seg.box.minX + seg.box.maxX) / 2;
 	const width = seg.box.maxX - seg.box.minX;
 	let bestIdx = Math.floor(sorted.length / 2);
 	let bestScore = -Infinity;
-	let right = boxes.get(sorted[0])!.maxX;
+	let right = strokeBox(sorted[0]).maxX;
 	for (let i = 1; i < sorted.length; i++) {
-		const left = boxes.get(sorted[i])!.minX;
+		const b = strokeBox(sorted[i]);
+		const left = b.minX;
 		const gap = left - right;
 		const score = gap - (Math.abs(left - mid) / width) * H; // Lücke groß, nahe der Mitte
 		if (score > bestScore) {
 			bestScore = score;
 			bestIdx = i;
 		}
-		right = Math.max(right, boxes.get(sorted[i])!.maxX);
+		if (b.maxX > right) right = b.maxX;
 	}
 	return [
-		...splitWide(sorted.slice(0, bestIdx), boxes, H, opts),
-		...splitWide(sorted.slice(bestIdx), boxes, H, opts),
+		...splitWide(sorted.slice(0, bestIdx), H, opts),
+		...splitWide(sorted.slice(bestIdx), H, opts),
 	];
 }

@@ -238,6 +238,12 @@ export class Surface {
 		return this.hidden.has(id);
 	}
 
+	/** Alle Striche, deren Bounds den Bereich berühren (nutzt den 2D-Raumindex statt Vollscan). */
+	strokesIn(top: number, bottom: number, left = -Infinity, right = Infinity): Stroke[] {
+		this.index.sync(this.doc.strokes);
+		return this.index.query(top, bottom, left, right);
+	}
+
 	/** Wortvorschlag als blasse Striche zeigen; `null` entfernt ihn. */
 	setSuggestion(strokes: Stroke[] | null) {
 		const nodes = (strokes ?? []).map((s) => {

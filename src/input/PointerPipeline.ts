@@ -629,7 +629,9 @@ export class PointerPipeline {
 		const g = this.gesture;
 		if (g?.kind !== "erase") return;
 		const doc = this.entry.doc;
-		const hits = doc.strokes.filter((s) => (!g.hlOnly || s.tool === "hl") && eraserHits(s, x1, y1, x2, y2, g.radius));
+		const r = g.radius;
+		const candidates = this.surface.strokesIn(Math.min(y1, y2) - r, Math.max(y1, y2) + r, Math.min(x1, x2) - r, Math.max(x1, x2) + r);
+		const hits = candidates.filter((s) => (!g.hlOnly || s.tool === "hl") && eraserHits(s, x1, y1, x2, y2, r));
 		if (!hits.length) return;
 		if (!g.precise) {
 			const removed = hits.map((stroke) => ({ stroke, index: g.origIndex.get(stroke.id) ?? doc.strokes.length }));

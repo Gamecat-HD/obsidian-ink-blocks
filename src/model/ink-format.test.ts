@@ -83,4 +83,14 @@ describe("encodeInk – Zeilen-Cache", () => {
 		expect(decodeInk(encodeInk(more)).strokes.map((s) => s.id)).toEqual([...doc.strokes.map((s) => s.id), "neu"]);
 		expect(decodeInk(encodeInk({ ...doc, strokes: doc.strokes.slice(1) })).strokes).toHaveLength(doc.strokes.length - 1);
 	});
+
+	it("decodeInk mit bekannten Strichen übernimmt identische Strich-Objekte direkt", () => {
+		const doc = sample();
+		const extra = { id: "neu", tool: "pen" as const, color: 1, size: 2, points: [10, 20, 0.5] };
+		const text = encodeInk({ ...doc, strokes: [...doc.strokes, extra] });
+		const decoded = decodeInk(text, doc.strokes);
+		expect(decoded.strokes).toHaveLength(doc.strokes.length + 1);
+		for (let i = 0; i < doc.strokes.length; i++) expect(decoded.strokes[i]).toBe(doc.strokes[i]);
+		expect(decoded.strokes.at(-1)?.id).toBe("neu");
+	});
 });

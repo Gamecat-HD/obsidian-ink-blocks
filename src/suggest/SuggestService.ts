@@ -224,10 +224,11 @@ export class SuggestService {
 			bottom: doc.h - RIGHT_MARGIN,
 			// Auf Linien bleiben; ist die Schrift höher als eine Linie, entsprechend mehr Abstand.
 			step: (unit) => (gap ? Math.ceil((unit * LINE_HEIGHTS) / gap) * gap : unit * LINE_HEIGHTS),
-			free: (box) => !doc.strokes.some((s) => {
-				const b = strokeBounds(s);
-				return b.maxX > box.minX && b.minX < box.maxX && b.maxY > box.minY && b.minY < box.maxY;
-			}),
+			free: (box) =>
+				!editor.surface.strokesIn(box.minY, box.maxY, box.minX, box.maxX).some((s) => {
+					const b = strokeBounds(s);
+					return b.maxX > box.minX && b.minX < box.maxX && b.maxY > box.minY && b.minY < box.maxY;
+				}),
 		});
 		return ghost ? { ghost, rest: ghost.text } : null;
 	}
@@ -403,7 +404,8 @@ export class SuggestService {
 		const note = file?.extension === "md" ? markdownToCorpus(await app.vault.cachedRead(file)).join(" ") : "";
 		const doc = editor.entry.doc;
 		const cached = doc.ocr ? { ...doc.ocr.lines, ...doc.ocr.fixed } : {};
-		const earlier = segmentLines(doc.strokes.filter((s) => !line.some((l) => l.id === s.id))).flat().map((seg) => cached[seg.key] ?? "").filter(Boolean).join(" ");
+		const lineIds = new Set(line.map((l) => l.id));
+		const earlier = segmentLines(doc.strokes.filter((s) => !lineIds.has(s.id))).flat().map((seg) => cached[seg.key] ?? "").filter(Boolean).join(" ");
 		const current = line.length > 1 ? ((await this.plugin.ocr.recognizeStrokes(line)) ?? word) : word;
 		return buildPrompt({ title: file?.basename ?? "", note, before: `${earlier} ${current}` });
 	}
